@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -12,7 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -23,6 +22,13 @@ import (
 
 	"github.com/owenrumney/mdview/internal/browser"
 	"github.com/owenrumney/mdview/render"
+)
+
+// Chat agents accepted in render.Options.ChatAgent.
+const (
+	AgentPi         = "pi"
+	AgentClaude     = "claude"
+	AgentWatchtower = "watchtower"
 )
 
 func Run(ctx context.Context, path string, opts render.Options) error {
@@ -47,28 +53,109 @@ func Run(ctx context.Context, path string, opts render.Options) error {
 	}
 
 	hub := newReloadHub()
-	chatToken, err := newChatToken(opts.Chat)
-	if err != nil {
-		return err
-	}
-	var backend chatBackend
+	chatToken := ""
 	if opts.Chat {
-		switch opts.ChatAgent {
-		case "pi":
-			backend, err = newPiRPCBackend(ctx, abs)
-		case "claude":
-			backend, err = newClaudeRPCBackend(ctx, abs, opts.ChatSession)
-		}
+		chatToken, err = newChatToken()
 		if err != nil {
 			return err
 		}
-		if backend != nil {
-			defer func() { _ = backend.Close() }()
-		}
+	}
+	backend, err := newChatBackend(ctx, abs, opts)
+	if err != nil {
+		return err
+	}
+	if backend != nil {
+		defer func() { _ = backend.Close() }()
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/", handleIndex(doc, chatToken, opts))
+	mux.HandleFunc("/document", handleDocument(doc, opts))
+	mux.HandleFunc("/assets/mermaid.min.js", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		_, _ = w.Write(render.MermaidJS)
+	})
+	mux.HandleFunc("/events", hub.handleSSE)
+	if opts.Chat {
+		mux.HandleFunc("/chat", handleChat(doc, chatToken, opts, backend))
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	url := "http://" + listener.Addr().String()
+
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	watcher, watchTarget, err := startWatcher(doc)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = watcher.Close() }()
+
+	go watchLoop(ctx, watcher, watchTarget, hub)
+
+	// Closing the tab does not end the process, so exit when idle.
+	ctx, stopIdle := context.WithCancel(ctx)
+	defer stopIdle()
+	go watchIdle(ctx, hub, opts.Idle, stopIdle)
+
+	serverErr := make(chan error, 1)
+	go func() {
+		err := srv.Serve(listener)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+			return
+		}
+		serverErr <- nil
+	}()
+
+	slog.Info("mdview live", "url", url, "file", abs)
+	if err := browser.Open(url); err != nil {
+		slog.Warn("could not open browser", "err", err)
+	}
+
+	select {
+	case <-ctx.Done():
+	case err := <-serverErr:
+		if err != nil {
+			return fmt.Errorf("serve: %w", err)
+		}
+	}
+
+	slog.Info("shutting down")
+	hub.close()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("shut down server: %w", err)
+	}
+	return nil
+}
+
+// newChatBackend returns nil when chat is off.
+func newChatBackend(ctx context.Context, path string, opts render.Options) (chatBackend, error) {
+	if !opts.Chat {
+		return nil, nil
+	}
+	switch opts.ChatAgent {
+	case AgentPi:
+		return newPiRPCBackend(ctx, path)
+	case AgentClaude:
+		return newClaudeRPCBackend(ctx, path, opts.ChatSession)
+	case AgentWatchtower:
+		return watchtowerBackend{session: opts.ChatSession}, nil
+	}
+	return nil, fmt.Errorf("unknown chat agent %q", opts.ChatAgent)
+}
+
+func handleIndex(doc servedDocument, chatToken string, opts render.Options) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
 			return
@@ -107,8 +194,11 @@ func Run(ctx context.Context, path string, opts render.Options) error {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(body)
-	})
-	mux.HandleFunc("/document", func(w http.ResponseWriter, r *http.Request) {
+	}
+}
+
+func handleDocument(doc servedDocument, opts render.Options) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if !doc.dir {
 			http.NotFound(w, r)
 			return
@@ -133,88 +223,32 @@ func Run(ctx context.Context, path string, opts render.Options) error {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(documentResponse{File: current, Title: rendered.Title, Body: string(rendered.Body), TOC: rendered.TOC})
-	})
-	mux.HandleFunc("/assets/mermaid.min.js", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		_, _ = w.Write(render.MermaidJS)
-	})
-	mux.HandleFunc("/events", hub.handleSSE)
-	if opts.Chat {
-		mux.HandleFunc("/chat", handleChat(doc, chatToken, opts, backend))
 	}
+}
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return fmt.Errorf("listen: %w", err)
-	}
-	url := "http://" + listener.Addr().String()
-
-	srv := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
+// startWatcher returns the watcher and the single file to filter events on,
+// which is empty when doc is a directory.
+func startWatcher(doc servedDocument) (*fsnotify.Watcher, string, error) {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
-		return fmt.Errorf("fsnotify: %w", err)
+		return nil, "", fmt.Errorf("fsnotify: %w", err)
 	}
-	defer func() { _ = watcher.Close() }()
-	watchTarget := abs
 	if doc.dir {
-		if err := watchDirs(watcher, abs); err != nil {
-			return err
+		if err := watchDirs(watcher, doc.root); err != nil {
+			_ = watcher.Close()
+			return nil, "", err
 		}
-		watchTarget = ""
-	} else {
-		if err := watcher.Add(abs); err != nil {
-			return fmt.Errorf("watch file: %w", err)
-		}
-		if err := watcher.Add(filepath.Dir(abs)); err != nil {
-			return fmt.Errorf("watch dir: %w", err)
-		}
+		return watcher, "", nil
 	}
-
-	go watchLoop(ctx, watcher, watchTarget, hub)
-
-	// Nothing else ends this process. Without it, closing the tab leaves mdview
-	// and its chat agent resident for as long as the machine is up — four of
-	// them, weeks old, holding a claude subprocess each.
-	ctx, stopIdle := context.WithCancel(ctx)
-	defer stopIdle()
-	go watchIdle(ctx, hub, opts.Idle, stopIdle)
-
-	serverErr := make(chan error, 1)
-	go func() {
-		err := srv.Serve(listener)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serverErr <- err
-			return
-		}
-		serverErr <- nil
-	}()
-
-	slog.Info("mdview live", "url", url, "file", abs)
-	if err := browser.Open(url); err != nil {
-		slog.Warn("could not open browser", "err", err)
+	if err := watcher.Add(doc.root); err != nil {
+		_ = watcher.Close()
+		return nil, "", fmt.Errorf("watch file: %w", err)
 	}
-
-	select {
-	case <-ctx.Done():
-	case err := <-serverErr:
-		if err != nil {
-			return err
-		}
+	if err := watcher.Add(filepath.Dir(doc.root)); err != nil {
+		_ = watcher.Close()
+		return nil, "", fmt.Errorf("watch dir: %w", err)
 	}
-
-	slog.Info("shutting down")
-	hub.close()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	return nil
+	return watcher, doc.root, nil
 }
 
 type servedDocument struct {
@@ -235,13 +269,6 @@ func (d servedDocument) withFreshFiles() (servedDocument, error) {
 	return d, nil
 }
 
-func (d servedDocument) selected(r *http.Request) (string, string, error) {
-	if !d.dir {
-		return d.root, filepath.Base(d.root), nil
-	}
-	return d.selectedFile(r.URL.Query().Get("file"))
-}
-
 func (d servedDocument) selectedFile(name string) (string, string, error) {
 	if !d.dir {
 		return d.root, filepath.Base(d.root), nil
@@ -258,11 +285,6 @@ func (d servedDocument) selectedFile(name string) (string, string, error) {
 	return "", "", fmt.Errorf("unknown markdown file %q", name)
 }
 
-func (d servedDocument) fileFromRequest(name string) (string, error) {
-	path, _, err := d.selectedFile(name)
-	return path, err
-}
-
 func (d servedDocument) fileTree(current string) []render.FileEntry {
 	if !d.dir {
 		return nil
@@ -275,24 +297,15 @@ func cleanRelativeFile(name string) string {
 	if name == "" {
 		return ""
 	}
-	name = pathClean(name)
+	name = path.Clean(name)
 	if name == "." || strings.HasPrefix(name, "../") || strings.HasPrefix(name, "/") {
 		return ""
 	}
 	return name
 }
 
-func pathClean(value string) string {
-	cleaned := filepath.ToSlash(filepath.Clean(value))
-	return strings.TrimPrefix(cleaned, "./")
-}
-
 func buildFileTree(files []string, current string) []render.FileEntry {
-	type node struct {
-		entry    render.FileEntry
-		children map[string]*node
-	}
-	root := &node{children: map[string]*node{}}
+	root := &fileNode{children: map[string]*fileNode{}}
 	for _, file := range files {
 		parts := strings.Split(file, "/")
 		parent := root
@@ -302,46 +315,52 @@ func buildFileTree(files []string, current string) []render.FileEntry {
 			}
 			isFile := i == len(parts)-1
 			if isFile {
-				parent.children[part] = &node{entry: render.FileEntry{Name: part, Path: file, Selected: file == current}}
+				parent.children[part] = &fileNode{entry: render.FileEntry{Name: part, Path: file, Selected: file == current}}
 				continue
 			}
 			child := parent.children[part]
 			if child == nil {
-				child = &node{entry: render.FileEntry{Name: part, Dir: true}, children: map[string]*node{}}
+				child = &fileNode{entry: render.FileEntry{Name: part, Dir: true}, children: map[string]*fileNode{}}
 				parent.children[part] = child
 			}
 			parent = child
 		}
 	}
-	var convert func(*node) []render.FileEntry
-	convert = func(n *node) []render.FileEntry {
-		keys := make([]string, 0, len(n.children))
-		for key := range n.children {
-			keys = append(keys, key)
-		}
-		slices.SortFunc(keys, func(a, b string) int {
-			ad := n.children[a].entry.Dir
-			bd := n.children[b].entry.Dir
-			if ad != bd {
-				if ad {
-					return -1
-				}
-				return 1
-			}
-			return strings.Compare(strings.ToLower(a), strings.ToLower(b))
-		})
-		out := make([]render.FileEntry, 0, len(keys))
-		for _, key := range keys {
-			child := n.children[key]
-			entry := child.entry
-			if entry.Dir {
-				entry.Children = convert(child)
-			}
-			out = append(out, entry)
-		}
-		return out
+	return root.sortedEntries()
+}
+
+type fileNode struct {
+	entry    render.FileEntry
+	children map[string]*fileNode
+}
+
+// sortedEntries lists directories first, then files, each case-insensitively.
+func (n *fileNode) sortedEntries() []render.FileEntry {
+	keys := make([]string, 0, len(n.children))
+	for key := range n.children {
+		keys = append(keys, key)
 	}
-	return convert(root)
+	slices.SortFunc(keys, func(a, b string) int {
+		ad := n.children[a].entry.Dir
+		bd := n.children[b].entry.Dir
+		if ad != bd {
+			if ad {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+	})
+	out := make([]render.FileEntry, 0, len(keys))
+	for _, key := range keys {
+		child := n.children[key]
+		entry := child.entry
+		if entry.Dir {
+			entry.Children = child.sortedEntries()
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 func markdownFiles(dir string) ([]string, error) {
@@ -372,10 +391,7 @@ func markdownFiles(dir string) ([]string, error) {
 	return files, nil
 }
 
-func newChatToken(enabled bool) (string, error) {
-	if !enabled {
-		return "", nil
-	}
+func newChatToken() (string, error) {
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", fmt.Errorf("generate chat token: %w", err)
@@ -423,15 +439,9 @@ func handleChat(doc servedDocument, token string, opts render.Options, backend c
 			return
 		}
 
-		r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
-		defer func() { _ = r.Body.Close() }()
-		var req chatRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "invalid json", http.StatusBadRequest)
-			return
-		}
-		if req.Message == "" {
-			http.Error(w, "message is required", http.StatusBadRequest)
+		req, err := decodeChatRequest(w, r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 
@@ -440,12 +450,12 @@ func handleChat(doc servedDocument, token string, opts render.Options, backend c
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		path, err := reqDoc.fileFromRequest(req.File)
+		path, _, err := reqDoc.selectedFile(req.File)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		reply, err := chatReply(r.Context(), path, req.Message, req.Selection, opts, backend)
+		reply, err := backend.Reply(r.Context(), path, req.Message, req.Selection)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -463,69 +473,17 @@ func handleChat(doc servedDocument, token string, opts render.Options, backend c
 	}
 }
 
-func chatReply(ctx context.Context, path, message string, selection *chatSelection, opts render.Options, backend chatBackend) (string, error) {
-	if opts.ChatAgent == "pi" {
-		if backend != nil {
-			return backend.Reply(ctx, path, message, selection)
-		}
-		return piChatReply(ctx, path, message, selection)
+func decodeChatRequest(w http.ResponseWriter, r *http.Request) (chatRequest, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
+	defer func() { _ = r.Body.Close() }()
+	var req chatRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		return chatRequest{}, errors.New("invalid json")
 	}
-	if opts.ChatAgent == "claude" {
-		if backend == nil {
-			return "", errors.New("claude chat backend is not running")
-		}
-		return backend.Reply(ctx, path, message, selection)
+	if req.Message == "" {
+		return chatRequest{}, errors.New("message is required")
 	}
-	if opts.ChatAgent == "watchtower" {
-		if opts.ChatSession == "" {
-			return "", errors.New("watchtower chat requires --chat-session")
-		}
-		bin := strings.TrimSpace(os.Getenv("MDVIEW_WATCHTOWER_BIN"))
-		if bin == "" {
-			var err error
-			bin, err = exec.LookPath("watchtower")
-			if err != nil {
-				return "", errors.New("watchtower not found in PATH")
-			}
-		}
-		args := []string{"chat", "prompt", "--session", opts.ChatSession, "--file", path}
-		if selection != nil && strings.TrimSpace(selection.Text) != "" {
-			args = append(args, "--selection", selection.Text)
-			if selection.Anchor != "" {
-				args = append(args, "--selection-anchor", selection.Anchor)
-			}
-			if selection.URL != "" {
-				args = append(args, "--selection-url", selection.URL)
-			}
-		}
-		cmd := exec.CommandContext(ctx, bin, args...) // #nosec G204,G702 -- watchtower binary is resolved from PATH/env by user request.
-		cmd.Stdin = strings.NewReader(message)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("watchtower chat failed: %w%s", err, commandStderr(stderr.String()))
-		}
-		reply := strings.TrimSpace(stdout.String())
-		if reply == "" {
-			return "", errors.New("watchtower chat returned an empty response")
-		}
-		return reply, nil
-	}
-
-	src, err := os.ReadFile(path) // #nosec G304 -- path is the CLI-selected markdown file
-	if err != nil {
-		return "", err
-	}
-	backendName := "mock"
-	if opts.ChatAgent != "" {
-		backendName = opts.ChatAgent
-	}
-	session := ""
-	if opts.ChatSession != "" {
-		session = fmt.Sprintf(" for session %s", opts.ChatSession)
-	}
-	return fmt.Sprintf("Chat UI is wired up to the %s backend%s, but no agent bridge is connected yet. I can see %s (%d bytes). You said: %s", backendName, session, filepath.Base(path), len(src), message), nil
+	return req, nil
 }
 
 func commandStderr(stderr string) string {
@@ -545,7 +503,7 @@ func isMarkdownPath(path string) bool {
 }
 
 func watchDirs(w *fsnotify.Watcher, root string) error {
-	return filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -557,6 +515,10 @@ func watchDirs(w *fsnotify.Watcher, root string) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return fmt.Errorf("walk dir %s: %w", root, err)
+	}
+	return nil
 }
 
 // idleCheck is how often an unwatched mdview notices it has been left.
@@ -615,26 +577,10 @@ func watchIdle(ctx context.Context, hub *reloadHub, idle time.Duration, stop con
 }
 
 func watchLoop(ctx context.Context, w *fsnotify.Watcher, target string, hub *reloadHub) {
-	var (
-		mu      sync.Mutex
-		pending bool
-	)
-	notify := func() {
-		mu.Lock()
-		if pending {
-			mu.Unlock()
-			return
-		}
-		pending = true
-		mu.Unlock()
-		time.AfterFunc(80*time.Millisecond, func() {
-			mu.Lock()
-			pending = false
-			mu.Unlock()
-			n := hub.broadcast()
-			slog.Info("reload", "file", target, "clients", n)
-		})
-	}
+	reload := debouncer{delay: 80 * time.Millisecond, fn: func() {
+		n := hub.broadcast()
+		slog.Info("reload", "file", target, "clients", n)
+	}}
 	for {
 		select {
 		case <-ctx.Done():
@@ -643,26 +589,9 @@ func watchLoop(ctx context.Context, w *fsnotify.Watcher, target string, hub *rel
 			if !ok {
 				return
 			}
-			if target != "" {
-				if filepath.Clean(ev.Name) != target {
-					continue
-				}
-				if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
-					time.AfterFunc(50*time.Millisecond, func() { _ = w.Add(target) })
-				}
-			} else {
-				if ev.Has(fsnotify.Create) {
-					if info, err := os.Stat(ev.Name); err == nil && info.IsDir() {
-						_ = watchDirs(w, ev.Name)
-						notify()
-						continue
-					}
-				}
-				if !isMarkdownPath(ev.Name) {
-					continue
-				}
+			if shouldReload(w, target, ev) {
+				reload.trigger()
 			}
-			notify()
 		case err, ok := <-w.Errors:
 			if !ok {
 				return
@@ -670,6 +599,50 @@ func watchLoop(ctx context.Context, w *fsnotify.Watcher, target string, hub *rel
 			slog.Warn("watcher error", "err", err)
 		}
 	}
+}
+
+// shouldReload reports whether ev affects the served document. It also re-adds
+// a replaced target file and starts watching newly created directories.
+func shouldReload(w *fsnotify.Watcher, target string, ev fsnotify.Event) bool {
+	if target != "" {
+		if filepath.Clean(ev.Name) != target {
+			return false
+		}
+		if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
+			time.AfterFunc(50*time.Millisecond, func() { _ = w.Add(target) })
+		}
+		return true
+	}
+	if ev.Has(fsnotify.Create) {
+		if info, err := os.Stat(ev.Name); err == nil && info.IsDir() {
+			_ = watchDirs(w, ev.Name)
+			return true
+		}
+	}
+	return isMarkdownPath(ev.Name)
+}
+
+// debouncer runs fn once, delay after the first trigger in a burst.
+type debouncer struct {
+	delay   time.Duration
+	fn      func()
+	mu      sync.Mutex
+	pending bool
+}
+
+func (d *debouncer) trigger() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pending {
+		return
+	}
+	d.pending = true
+	time.AfterFunc(d.delay, func() {
+		d.mu.Lock()
+		d.pending = false
+		d.mu.Unlock()
+		d.fn()
+	})
 }
 
 type reloadHub struct {

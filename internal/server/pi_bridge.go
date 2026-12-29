@@ -1,8 +1,6 @@
 package server
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,114 +8,52 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 )
 
-// piRPCBackend is the long-lived bridge between the mdview browser chat and a
-// background `pi --mode rpc` process. Keeping the process alive avoids paying
-// startup cost for every browser message and lets Pi keep turn context for the
-// lifetime of mdview.
+// piRPCBackend keeps one `pi` process alive across messages, which avoids
+// startup cost per message and preserves turn context.
 type piRPCBackend struct {
 	sessionDir string
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	events     chan piJSONEvent
-	done       chan error
-	mu         sync.Mutex
-	stderrMu   sync.Mutex
-	stderr     bytes.Buffer
+	*agentProcess
+	events chan piJSONEvent
+	mu     sync.Mutex
+	// readErr is set before events is closed, so read it only after that.
+	readErr error
+}
+
+// piReply accumulates the events of one Pi turn into its reply text.
+type piReply struct {
+	id            string
+	deltas        strings.Builder
+	lastAssistant string
 }
 
 func newPiRPCBackend(ctx context.Context, path string) (*piRPCBackend, error) {
-	bin := strings.TrimSpace(os.Getenv("MDVIEW_PI_BIN"))
-	if bin == "" {
-		var err error
-		bin, err = exec.LookPath("pi")
-		if err != nil {
-			return nil, errors.New("pi not found in PATH")
-		}
+	bin, err := resolveBinary("MDVIEW_PI_BIN", "pi")
+	if err != nil {
+		return nil, err
 	}
 	sessionDir, err := os.MkdirTemp("", "mdview-pi-")
 	if err != nil {
 		return nil, fmt.Errorf("create pi session dir: %w", err)
 	}
 	cmd := exec.CommandContext(ctx, bin, "--mode", "rpc", "--session-dir", sessionDir, "--append-system-prompt", mdviewSystemPrompt(path)) // #nosec G204,G702 -- pi binary is resolved from PATH/env by user request.
-	cmd.Dir = filepath.Dir(path)
-	if info, err := os.Stat(path); err == nil && info.IsDir() {
-		cmd.Dir = path
-	}
-	stdin, err := cmd.StdinPipe()
+	process, err := startAgentProcess(cmd, path)
 	if err != nil {
 		_ = os.RemoveAll(sessionDir)
-		return nil, err
+		return nil, fmt.Errorf("start pi: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = os.RemoveAll(sessionDir)
-		return nil, err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = os.RemoveAll(sessionDir)
-		return nil, err
-	}
-	backend := &piRPCBackend{
-		sessionDir: sessionDir,
-		cmd:        cmd,
-		stdin:      stdin,
-		events:     make(chan piJSONEvent, 64),
-		done:       make(chan error, 1),
-	}
-	if err := cmd.Start(); err != nil {
-		_ = os.RemoveAll(sessionDir)
-		return nil, err
-	}
-	go backend.readStdout(stdout)
-	go backend.readStderr(stderr)
-	go func() {
-		backend.done <- cmd.Wait()
-	}()
+	backend := &piRPCBackend{sessionDir: sessionDir, agentProcess: process, events: make(chan piJSONEvent, 64)}
+	go backend.readStdout(process.stdout)
 	return backend, nil
 }
 
 func (b *piRPCBackend) readStdout(r io.Reader) {
 	defer close(b.events)
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var event piJSONEvent
-		if err := json.Unmarshal(line, &event); err != nil {
-			continue
-		}
-		b.events <- event
-	}
-}
-
-func (b *piRPCBackend) readStderr(r io.Reader) {
-	buf := make([]byte, 4096)
-	for {
-		n, err := r.Read(buf)
-		if n > 0 {
-			b.stderrMu.Lock()
-			_, _ = b.stderr.Write(buf[:n])
-			if b.stderr.Len() > 8192 {
-				data := b.stderr.Bytes()
-				b.stderr.Reset()
-				_, _ = b.stderr.Write(data[len(data)-4096:])
-			}
-			b.stderrMu.Unlock()
-		}
-		if err != nil {
-			return
-		}
-	}
+	b.readErr = scanJSONLines(r, func(event piJSONEvent) { b.events <- event })
 }
 
 func (b *piRPCBackend) Reply(ctx context.Context, path, message string, selection *chatSelection) (string, error) {
@@ -138,8 +74,7 @@ func (b *piRPCBackend) Reply(ctx context.Context, path, message string, selectio
 		return "", fmt.Errorf("send prompt to pi rpc: %w%s", err, b.stderrTail())
 	}
 
-	var deltas strings.Builder
-	var lastAssistant string
+	reply := piReply{id: id}
 	for {
 		select {
 		case <-ctx.Done():
@@ -152,99 +87,66 @@ func (b *piRPCBackend) Reply(ctx context.Context, path, message string, selectio
 			return "", fmt.Errorf("pi rpc exited%s", b.stderrTail())
 		case event, ok := <-b.events:
 			if !ok {
+				if b.readErr != nil {
+					return "", fmt.Errorf("pi rpc closed: %w%s", b.readErr, b.stderrTail())
+				}
 				return "", fmt.Errorf("pi rpc closed%s", b.stderrTail())
 			}
-			if event.Type == "response" && event.ID == id && !event.Success {
-				if event.Error != "" {
-					return "", errors.New(event.Error)
-				}
-				return "", errors.New("pi rejected prompt")
-			}
-			if event.AssistantMessageEvent != nil && event.AssistantMessageEvent.Type == "text_delta" {
-				deltas.WriteString(event.AssistantMessageEvent.Delta)
-				continue
-			}
-			switch event.Type {
-			case "message_end":
-				if event.Message.Role == "assistant" {
-					if text := piContentText(event.Message.Content); text != "" {
-						lastAssistant = text
-					}
-				}
-			case "agent_end":
-				if text := strings.TrimSpace(deltas.String()); text != "" {
-					return text, nil
-				}
-				if text := lastPiAssistantText(event.Messages); text != "" {
-					return text, nil
-				}
-				if strings.TrimSpace(lastAssistant) != "" {
-					return strings.TrimSpace(lastAssistant), nil
-				}
-				return "", errors.New("pi completed without assistant text")
+			if text, done, err := reply.handle(event); done {
+				return text, err
 			}
 		}
 	}
+}
+
+// handle folds one event into the reply; done reports that the turn is over.
+func (r *piReply) handle(event piJSONEvent) (text string, done bool, err error) {
+	if event.Type == "response" && event.ID == r.id && !event.Success {
+		if event.Error != "" {
+			return "", true, errors.New(event.Error)
+		}
+		return "", true, errors.New("pi rejected prompt")
+	}
+	if event.AssistantMessageEvent != nil && event.AssistantMessageEvent.Type == "text_delta" {
+		r.deltas.WriteString(event.AssistantMessageEvent.Delta)
+		return "", false, nil
+	}
+	switch event.Type {
+	case "message_end":
+		if event.Message.Role == "assistant" {
+			if text := piContentText(event.Message.Content); text != "" {
+				r.lastAssistant = text
+			}
+		}
+	case "agent_end":
+		text, err := r.finalText(event.Messages)
+		return text, true, err
+	}
+	return "", false, nil
+}
+
+func (r *piReply) finalText(messages []piAgentMessage) (string, error) {
+	if text := strings.TrimSpace(r.deltas.String()); text != "" {
+		return text, nil
+	}
+	if text := lastPiAssistantText(messages); text != "" {
+		return text, nil
+	}
+	if text := strings.TrimSpace(r.lastAssistant); text != "" {
+		return text, nil
+	}
+	return "", errors.New("pi completed without assistant text")
 }
 
 func (b *piRPCBackend) abortAndDrain() {
 	_, _ = b.stdin.Write([]byte(`{"type":"abort"}` + "\n"))
-	timer := time.NewTimer(5 * time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-timer.C:
-			return
-		case event, ok := <-b.events:
-			if !ok || event.Type == "agent_end" {
-				return
-			}
-		}
-	}
-}
-
-func (b *piRPCBackend) stderrTail() string {
-	b.stderrMu.Lock()
-	defer b.stderrMu.Unlock()
-	return commandStderr(b.stderr.String())
+	drainUntil(b.events, func(event piJSONEvent) bool { return event.Type == "agent_end" })
 }
 
 func (b *piRPCBackend) Close() error {
-	if b.stdin != nil {
-		_ = b.stdin.Close()
-	}
-	if b.cmd != nil && b.cmd.Process != nil {
-		_ = b.cmd.Process.Kill()
-	}
-	if b.sessionDir != "" {
-		_ = os.RemoveAll(b.sessionDir)
-	}
-	return nil
-}
-
-func piChatReply(ctx context.Context, path, message string, selection *chatSelection) (string, error) {
-	bin := strings.TrimSpace(os.Getenv("MDVIEW_PI_BIN"))
-	if bin == "" {
-		var err error
-		bin, err = exec.LookPath("pi")
-		if err != nil {
-			return "", errors.New("pi not found in PATH")
-		}
-	}
-	prompt := mdviewPrompt(path, message, selection)
-	cmd := exec.CommandContext(ctx, bin, "--mode", "json", "--append-system-prompt", mdviewSystemPrompt(path), prompt) // #nosec G204,G702 -- pi binary is resolved from PATH/env by user request.
-	cmd.Dir = filepath.Dir(path)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("pi chat failed: %w%s", err, commandStderr(stderr.String()))
-	}
-	reply := strings.TrimSpace(assistantTextFromPiJSON(stdout.Bytes()))
-	if reply == "" {
-		return "", errors.New("pi chat returned an empty response")
-	}
-	return reply, nil
+	err := b.agentProcess.Close()
+	_ = os.RemoveAll(b.sessionDir)
+	return err
 }
 
 func mdviewSystemPrompt(path string) string {
@@ -270,7 +172,6 @@ func mdviewPrompt(path, message string, selection *chatSelection) string {
 type piJSONEvent struct {
 	ID                    string                 `json:"id,omitempty"`
 	Type                  string                 `json:"type"`
-	Command               string                 `json:"command,omitempty"`
 	Success               bool                   `json:"success,omitempty"`
 	Error                 string                 `json:"error,omitempty"`
 	AssistantMessageEvent *assistantMessageEvent `json:"assistantMessageEvent,omitempty"`
@@ -286,43 +187,6 @@ type assistantMessageEvent struct {
 type piAgentMessage struct {
 	Role    string          `json:"role"`
 	Content json.RawMessage `json:"content"`
-}
-
-func assistantTextFromPiJSON(data []byte) string {
-	var deltas strings.Builder
-	var lastAssistant string
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var event piJSONEvent
-		if err := json.Unmarshal(line, &event); err != nil {
-			continue
-		}
-		if event.AssistantMessageEvent != nil && event.AssistantMessageEvent.Type == "text_delta" {
-			deltas.WriteString(event.AssistantMessageEvent.Delta)
-			continue
-		}
-		switch event.Type {
-		case "message_end":
-			if event.Message.Role == "assistant" {
-				if text := piContentText(event.Message.Content); text != "" {
-					lastAssistant = text
-				}
-			}
-		case "agent_end":
-			if text := lastPiAssistantText(event.Messages); text != "" {
-				lastAssistant = text
-			}
-		}
-	}
-	if text := strings.TrimSpace(deltas.String()); text != "" {
-		return text
-	}
-	return strings.TrimSpace(lastAssistant)
 }
 
 func lastPiAssistantText(messages []piAgentMessage) string {
