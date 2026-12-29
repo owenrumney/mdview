@@ -1,119 +1,128 @@
+<div align="center">
+
 # mdview
 
-A small CLI that renders a Markdown file to HTML and opens it in your browser. GitHub-flavored Markdown, syntax highlighting, Mermaid diagrams, and an optional live-reload watch mode.
+**Beautiful Markdown in your browser, one command away.**
+
+[![Test](https://github.com/owenrumney/mdview/actions/workflows/test.yml/badge.svg)](https://github.com/owenrumney/mdview/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/owenrumney/mdview)](https://github.com/owenrumney/mdview/releases/latest)
+[![Go version](https://img.shields.io/github/go-mod/go-version/owenrumney/mdview)](go.mod)
+[![License: MIT](https://img.shields.io/github/license/owenrumney/mdview)](LICENSE)
+
+<img src=".github/images/directory.png" alt="mdview showing a directory of Markdown files, with a file tree, table of contents, Mermaid diagram and highlighted Go code" width="900">
+
+</div>
+
+## Quick start
+
+```bash
+brew tap owenrumney/tools
+brew install --cask mdview
+
+mdview README.md
+```
+
+## Features
+
+- **GitHub-flavored Markdown**: tables, task lists, strikethrough, autolinks, footnotes and definition lists
+- **Mermaid diagrams**: bundled, so no network is required
+- **Syntax highlighting**: with copy buttons on code blocks
+- **Live reload**: save the file and the browser updates
+- **Directory mode**: browse a folder of Markdown from a collapsible file tree
+- **Export**: PDF with heading bookmarks, or HTML
+- **Click to zoom**: for images and diagrams; press Esc to close
+- **Document chat** (experimental): ask Pi or Claude about the file you are reading
+
+### Dark and light themes
+
+| Dark (default) | Light (`--light`) |
+| :---: | :---: |
+| <img src=".github/images/dark.png" alt="mdview dark theme"> | <img src=".github/images/light.png" alt="mdview light theme"> |
 
 ## Install
 
-### MacOS - Homebrew
+**Homebrew (macOS)**
 
-The quickest way on MacOS is to install with brew
-
-```
+```bash
 brew tap owenrumney/tools
 brew install --cask mdview
 ```
+
+**Go**
 
 ```bash
 go install github.com/owenrumney/mdview/cmd/mdview@latest
 ```
 
-Or build from source:
+**Binaries** for Linux, macOS and Windows are on the [releases page](https://github.com/owenrumney/mdview/releases).
+
+**From source**
 
 ```bash
-make install 
+make install
 ```
 
 ## Usage
 
-```bash
-mdview path/to/file.md
-mdview path/to/markdown-directory
-```
+| Command | What it does |
+| --- | --- |
+| `mdview notes.md` | Render once and open in the browser |
+| `mdview -w notes.md` | Live preview while you edit |
+| `mdview docs` | Browse a directory, with file tree and live reload |
+| `mdview -c notes.md` | Add a table-of-contents sidebar |
+| `mdview --light notes.md` | Use the light theme |
+| `mdview --pdf notes.md` | Write `notes.pdf` next to the input and open it |
+| `mdview --html notes.md` | Write `notes.html` next to the input and open it |
+| `mdview --chat notes.md` | Open with the chat sidebar |
 
-One-shot mode renders a file to a temp HTML file and opens it in your default browser. Directory mode starts the local watch server, enables the contents sidebar, and shows a collapsible tree of markdown files found under that directory. Files are rendered lazily when opened in the tree.
-
-If the input file does not exist, mdview asks whether to create it before rendering. Answer `y`/`yes` to create an empty file and start work, or press Enter to abort.
+If the input file does not exist, mdview offers to create it.
 
 ### Flags
 
 | Flag | Description |
 | --- | --- |
 | `-w`, `--watch` | Serve the file over a local HTTP server and reload the browser on changes |
-| `--pdf` | Render to PDF (next to the input file) and open it. Requires Chrome/Chromium/Edge/Brave |
-| `--html` | Render to HTML (next to the input file) and open it |
-| `--force` | Overwrite an existing output file when using `--pdf` or `--html` |
+| `--idle` | In watch mode, exit after this long with no browser attached (default `30m`, `0` to stay up) |
 | `-c`, `--contents` | Show a table-of-contents sidebar with links to each heading |
-| `--chat` | Show an experimental document chat sidebar; implies `--watch` and defaults to the `pi` backend |
-| `--chat-agent` | Experimental chat backend name for `--chat` |
-| `--chat-session` | Experimental chat backend session identifier for `--chat` |
 | `-l`, `--light` | Light theme (default is dark) |
-| `--unsafe` | Allow raw HTML in markdown and relaxed Mermaid security. Only use on trusted files |
+| `--pdf` | Render to PDF and open it. Requires Chrome, Chromium, Edge or Brave |
+| `--html` | Render to HTML and open it |
+| `--force` | Overwrite an existing output file when using `--pdf` or `--html` |
+| `--chat` | Show the experimental chat sidebar; implies `--watch` |
+| `--chat-agent` | Chat backend: `pi` (default), `claude` or `watchtower` |
+| `--chat-session` | Existing session ID for the `claude` or `watchtower` backend |
+| `--unsafe` | Allow raw HTML and relaxed Mermaid security. Only use on trusted files |
 | `-v`, `--version` | Print version info |
 | `-h`, `--help` | Show help |
 
-`--watch`, `--pdf`, and `--html` are mutually exclusive. If the output file already exists, use `--force` to overwrite it.
+`--watch`, `--pdf` and `--html` are mutually exclusive. Directories and `--chat` cannot be combined with `--pdf` or `--html`.
 
-Set `MDVIEW_BROWSER` to force a browser instead of the OS default, e.g. `MDVIEW_BROWSER=Firefox mdview -w README.md` on macOS.
+### Environment variables
 
-### Examples
+| Variable | Description |
+| --- | --- |
+| `MDVIEW_BROWSER` | Browser to use instead of the OS default, e.g. `Firefox` on macOS |
+| `MDVIEW_PI_BIN` | Path to `pi` if it is not on `PATH` |
+| `MDVIEW_CLAUDE_BIN` | Path to `claude` if it is not on `PATH` |
+| `MDVIEW_WATCHTOWER_BIN` | Path to `watchtower` if it is not on `PATH` |
 
-Render once and open:
+## Document chat
 
-```bash
-mdview README.md
-```
-
-Live preview while editing:
-
-```bash
-mdview --watch docs/guide.md
-```
-
-Open a directory of markdown files with a collapsible tree explorer:
+> [!NOTE]
+> Chat is experimental.
 
 ```bash
-mdview docs
+mdview --chat docs/guide.md                      # Pi
+mdview --chat --chat-agent claude docs/guide.md  # Claude Code
 ```
 
-Experimental chat sidebar with Pi:
+Install and log in to `pi` or `claude` first. mdview keeps one agent process alive until it exits, so follow-up questions share context.
 
-```bash
-mdview --chat docs/guide.md
-```
+- **Claude** uses your Claude Code login. mdview removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from its environment so it does not switch to API billing. Resume a session with `--chat-session <id>`.
+- **Watchtower** bridges prompts to a managed session: `--chat-agent watchtower --chat-session <id>`.
 
-`--chat` implies watch mode and defaults to the `pi` backend. mdview starts a background `pi --mode rpc` process, sends chat messages to it over JSONL, and reuses that process until mdview exits. The chat box is focused automatically on open and after replies.
-
-If `pi` is not on your `PATH`, point mdview at it:
-
-```bash
-MDVIEW_PI_BIN=/path/to/pi mdview --chat docs/guide.md
-```
-
-Watchtower can launch mdview with `--chat-agent watchtower --chat-session <id>` to bridge prompts to a managed session instead of spawning Pi directly.
-
-Light mode:
-
-```bash
-mdview --light notes.md
-```
-
-Render to PDF and open in the system PDF viewer (e.g. macOS Preview). Headings become bookmarks in the navigation sidebar:
-
-```bash
-mdview --pdf notes.md   # writes notes.pdf alongside the input
-mdview --pdf --force notes.md  # overwrites notes.pdf if it already exists
-```
-
-Render to HTML and open in the browser:
-
-```bash
-mdview --html notes.md  # writes notes.html alongside the input
-mdview --html --force notes.md # overwrites notes.html if it already exists
-```
-
-## Pi bridge
-
-The Pi bridge is built in; there is no separate server to run.
+<details>
+<summary>How the Pi bridge works</summary>
 
 When you run `mdview --chat file.md`, mdview:
 
@@ -121,35 +130,11 @@ When you run `mdview --chat file.md`, mdview:
 2. creates a private token for the browser chat endpoint;
 3. starts `pi --mode rpc --session-dir <temp-dir> --append-system-prompt <mdview prompt>`;
 4. forwards each browser chat message to Pi as a JSONL `prompt` command;
-5. returns Pi's assistant text to the browser and renders it as Markdown.
+5. returns Pi's reply to the browser and renders it as Markdown.
 
-The bridge code lives in `internal/server/pi_bridge.go`. It keeps one Pi RPC process alive for the mdview session so follow-up questions share context and responses are faster than spawning Pi for each message.
+The code lives in `internal/server/pi_bridge.go`.
 
-Useful environment variables:
-
-| Variable | Description |
-| --- | --- |
-| `MDVIEW_PI_BIN` | Path to the `pi` executable if it is not on `PATH` |
-| `MDVIEW_BROWSER` | Browser opener override, e.g. `Firefox` on macOS |
-| `MDVIEW_WATCHTOWER_BIN` | Path to `watchtower` when using `--chat-agent watchtower` |
-
-If Pi is not installed or authenticated, `mdview --chat` will fail with the Pi startup error. Configure Pi normally first (for example, run `pi` and complete login/model setup), then retry `mdview --chat file.md`.
-
-## Features
-
-- GitHub-flavored Markdown (tables, task lists, strikethrough, autolinks)
-- Footnotes and definition lists
-- Syntax highlighting via Chroma (`github-dark` / `github`)
-- Mermaid diagrams (bundled, no network required)
-- Copy-to-clipboard buttons on code blocks
-- Click images or Mermaid diagrams to zoom (Esc or click backdrop to close)
-- Live reload over Server-Sent Events when `--watch` is set
-- Experimental document chat sidebar in watch mode, backed by Pi RPC by default
-- PDF export with heading bookmarks when `--pdf` is set
-- HTML export when `--html` is set
-- Optional table-of-contents sidebar with `--contents`
-- Directory mode with a recursive markdown tree explorer and lazy file rendering
-- Auto-generated heading IDs
+</details>
 
 ## Development
 
@@ -167,18 +152,15 @@ make clean
 
 The bundled Mermaid version is controlled by `MERMAID_VERSION` in the Makefile.
 
-## Project layout
-
 ```
 cmd/mdview/         # CLI entrypoint
-internal/render/    # Markdown -> HTML, embedded assets, Mermaid extension
-internal/server/    # Watch-mode HTTP server, SSE live reload, chat backends, Pi bridge
-internal/pdf/       # Headless-Chrome PDF generation
+render/             # Markdown -> HTML, embedded assets, Mermaid extension
+internal/server/    # Watch-mode HTTP server, live reload, chat backends
+internal/pdf/       # Headless-browser PDF generation
 internal/browser/   # Cross-platform "open URL" helper
 examples/           # Sample markdown
 ```
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
-
+MIT. See [LICENSE](LICENSE).
