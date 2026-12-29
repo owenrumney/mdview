@@ -2,14 +2,14 @@
 
 # mdview
 
-**Beautiful Markdown in your browser, one command away.**
+**Read, discuss and edit Markdown in your browser, with an agent alongside.**
 
 [![Test](https://github.com/owenrumney/mdview/actions/workflows/test.yml/badge.svg)](https://github.com/owenrumney/mdview/actions/workflows/test.yml)
 [![Release](https://img.shields.io/github/v/release/owenrumney/mdview)](https://github.com/owenrumney/mdview/releases/latest)
 [![Go version](https://img.shields.io/github/go-mod/go-version/owenrumney/mdview)](go.mod)
 [![License: MIT](https://img.shields.io/github/license/owenrumney/mdview)](LICENSE)
 
-<img src=".github/images/directory.png" alt="mdview showing a directory of Markdown files, with a file tree, table of contents, Mermaid diagram and highlighted Go code" width="900">
+<img src=".github/images/chat.png" alt="mdview with a paragraph selected and attached to the chat sidebar, where the user is asking for it to be rewritten" width="900">
 
 </div>
 
@@ -19,11 +19,31 @@
 brew tap owenrumney/tools
 brew install --cask mdview
 
-mdview README.md
+mdview README.md         # read it
+mdview --chat README.md  # work through it with an agent
 ```
+
+## Work through a document with chat
+
+Open a file with `--chat` and an agent sits beside it. You read the rendered page, and the agent answers questions and edits the Markdown for you.
+
+```bash
+mdview --chat docs/guide.md                      # Pi
+mdview --chat --chat-agent claude docs/guide.md  # Claude Code
+```
+
+1. **Select** any text in the page. It attaches to your next message, along with the heading it sits under.
+2. **Ask** a question or request a change, such as "rewrite this for someone new to the project". Enter sends, Shift+Enter adds a line.
+3. **See the result.** If the agent edits the file, the page reloads once its reply is in, and your conversation stays put.
+4. **Keep going.** The agent remembers earlier messages, so you can refine a section or move on to the next.
+
+To work through a whole folder, run `mdview --chat docs`. The chat follows the file you have open, and each file keeps its own conversation in the sidebar.
+
+Edits are written straight to your file, so commit first if you want an easy way back. Chat is experimental; see [chat setup](#chat-setup) for what each agent needs.
 
 ## Features
 
+- **Document chat** (experimental): ask Pi or Claude about the text you select, and have them edit it
 - **GitHub-flavored Markdown**: tables, task lists, strikethrough, autolinks, footnotes and definition lists
 - **Mermaid diagrams**: bundled, so no network is required
 - **Syntax highlighting**: with copy buttons on code blocks
@@ -31,7 +51,10 @@ mdview README.md
 - **Directory mode**: browse a folder of Markdown from a collapsible file tree
 - **Export**: PDF with heading bookmarks, or HTML
 - **Click to zoom**: for images and diagrams; press Esc to close
-- **Document chat** (experimental): ask Pi or Claude about the file you are reading
+
+### Browse a directory
+
+<img src=".github/images/directory.png" alt="mdview showing a directory of Markdown files, with a file tree, table of contents, Mermaid diagram and highlighted Go code" width="900">
 
 ### Dark and light themes
 
@@ -73,7 +96,7 @@ make install
 | `mdview --light notes.md` | Use the light theme |
 | `mdview --pdf notes.md` | Write `notes.pdf` next to the input and open it |
 | `mdview --html notes.md` | Write `notes.html` next to the input and open it |
-| `mdview --chat notes.md` | Open with the chat sidebar |
+| `mdview --chat notes.md` | Read and edit with an agent in the chat sidebar |
 
 If the input file does not exist, mdview offers to create it.
 
@@ -106,19 +129,12 @@ If the input file does not exist, mdview offers to create it.
 | `MDVIEW_CLAUDE_BIN` | Path to `claude` if it is not on `PATH` |
 | `MDVIEW_WATCHTOWER_BIN` | Path to `watchtower` if it is not on `PATH` |
 
-## Document chat
+## Chat setup
 
-> [!NOTE]
-> Chat is experimental.
+Install and log in to `pi` or `claude` first. mdview keeps one agent process alive until it exits.
 
-```bash
-mdview --chat docs/guide.md                      # Pi
-mdview --chat --chat-agent claude docs/guide.md  # Claude Code
-```
-
-Install and log in to `pi` or `claude` first. mdview keeps one agent process alive until it exits, so follow-up questions share context.
-
-- **Claude** uses your Claude Code login. mdview removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from its environment so it does not switch to API billing. Resume a session with `--chat-session <id>`.
+- **Pi** is the default.
+- **Claude** uses your Claude Code login and permission settings. mdview does not grant it any extra permissions, so it can only edit the file if your settings allow that. mdview also removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from its environment so it does not switch to API billing. Resume a session with `--chat-session <id>`.
 - **Watchtower** bridges prompts to a managed session: `--chat-agent watchtower --chat-session <id>`.
 
 <details>
