@@ -15,16 +15,31 @@ func quickGrace(t *testing.T) {
 	t.Cleanup(func() { idleGrace = restore })
 }
 
+// startIdle runs watchIdle and returns a channel closed when it gives up. Cleanup
+// waits for it to return, so it cannot outlive a test that changes idleGrace.
+func startIdle(t *testing.T, hub *reloadHub, idle time.Duration) <-chan struct{} {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watchIdle(ctx, hub, idle, func() { close(stopped) })
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return stopped
+}
+
 func TestAnUnwatchedServerGivesUp(t *testing.T) {
 	quickGrace(t)
 	hub := newReloadHub()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
 	// Nothing else ends the process: closing the tab used to leave mdview and
 	// its chat agent resident for weeks.
-	stopped := make(chan struct{})
-	go watchIdle(ctx, hub, time.Nanosecond, func() { close(stopped) })
+	stopped := startIdle(t, hub, time.Nanosecond)
 
 	select {
 	case <-stopped:
@@ -39,11 +54,7 @@ func TestAWatchedServerStaysUp(t *testing.T) {
 	ch := hub.subscribe()
 	defer hub.unsubscribe(ch)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	stopped := make(chan struct{})
-	go watchIdle(ctx, hub, time.Nanosecond, func() { close(stopped) })
+	stopped := startIdle(t, hub, time.Nanosecond)
 
 	// A browser is attached, so however long it sits there it is not idle.
 	select {
@@ -58,12 +69,9 @@ func TestAWatchedServerStaysUp(t *testing.T) {
 
 func TestZeroIdleStaysUpForever(t *testing.T) {
 	hub := newReloadHub()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
 	// For a terminal you are sitting in front of.
-	stopped := make(chan struct{})
-	go watchIdle(ctx, hub, 0, func() { close(stopped) })
+	stopped := startIdle(t, hub, 0)
 
 	select {
 	case <-stopped:
@@ -116,16 +124,13 @@ func TestAttachedCountsBrowsers(t *testing.T) {
 
 func TestAServerLivesOutItsGracePeriod(t *testing.T) {
 	hub := newReloadHub()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
 	// A browser that is slow to open must not be raced by a short --idle.
 	restore := idleGrace
 	idleGrace = 200 * time.Millisecond
-	defer func() { idleGrace = restore }()
+	t.Cleanup(func() { idleGrace = restore })
 
-	stopped := make(chan struct{})
-	go watchIdle(ctx, hub, time.Millisecond, func() { close(stopped) })
+	stopped := startIdle(t, hub, time.Millisecond)
 
 	select {
 	case <-stopped:

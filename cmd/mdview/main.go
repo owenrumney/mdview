@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -21,6 +22,20 @@ import (
 	"github.com/owenrumney/mdview/render"
 )
 
+type cliFlags struct {
+	watch       bool
+	light       bool
+	unsafe      bool
+	pdf         bool
+	html        bool
+	force       bool
+	contents    bool
+	chat        bool
+	chatAgent   string
+	chatSession string
+	idle        time.Duration
+}
+
 var (
 	version     = "dev"
 	commit      = "none"
@@ -38,19 +53,7 @@ func main() {
 }
 
 func newRootCmd() *cobra.Command {
-	var (
-		watch       bool
-		light       bool
-		unsafe      bool
-		pdfMode     bool
-		htmlMode    bool
-		force       bool
-		contents    bool
-		chat        bool
-		chatAgent   string
-		chatSession string
-		idle        time.Duration
-	)
+	var flags cliFlags
 
 	cmd := &cobra.Command{
 		Use:   "mdview <file-or-directory>",
@@ -62,65 +65,74 @@ func newRootCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if info.IsDir() {
-				if pdfMode || htmlMode {
-					return fmt.Errorf("directory input cannot be used with --pdf or --html")
-				}
-				watch = true
-				contents = true
+			opts, err := flags.validate(info.IsDir())
+			if err != nil {
+				return err
 			}
-			theme := render.ThemeDark
-			if light {
-				theme = render.ThemeLight
-			}
-			if pdfMode {
-				theme = render.ThemeLight
-			}
-			if chat {
-				if pdfMode || htmlMode {
-					return fmt.Errorf("--chat cannot be used with --pdf or --html")
-				}
-				watch = true
-				if chatAgent == "" {
-					chatAgent = "pi"
-				}
-			}
-			opts := render.Options{
-				Theme: theme, Unsafe: unsafe, Contents: contents,
-				Chat: chat, ChatAgent: chatAgent, ChatSession: chatSession,
-				Idle: idle,
-			}
-			if (chatAgent != "" || chatSession != "") && !chat {
-				return fmt.Errorf("--chat-agent and --chat-session require --chat")
-			}
-			if watch {
+			switch {
+			case flags.watch:
 				return server.Run(cmd.Context(), path, opts)
-			}
-			if pdfMode {
-				return runPDF(cmd.Context(), path, opts, force)
-			}
-			if htmlMode {
-				return runHTML(path, opts, force)
+			case flags.pdf:
+				return runPDF(cmd.Context(), path, opts, flags.force)
+			case flags.html:
+				return runHTML(path, opts, flags.force)
 			}
 			return runOnce(path, opts)
 		},
 	}
-	cmd.Flags().BoolVarP(&watch, "watch", "w", false, "watch the file and reload the browser on changes")
-	cmd.Flags().BoolVarP(&light, "light", "l", false, "render in light mode (default is dark)")
-	cmd.Flags().BoolVar(&unsafe, "unsafe", false, "allow raw HTML in markdown and relaxed mermaid security (only use on trusted files)")
-	cmd.Flags().BoolVar(&pdfMode, "pdf", false, "render to PDF (requires Chrome/Chromium/Edge/Brave) and open it")
-	cmd.Flags().BoolVar(&htmlMode, "html", false, "render to HTML next to the input file and open it")
-	cmd.Flags().BoolVar(&force, "force", false, "overwrite an existing output file when using --pdf or --html")
-	cmd.Flags().BoolVarP(&contents, "contents", "c", false, "show a table-of-contents sidebar with header links")
-	cmd.Flags().BoolVar(&chat, "chat", false, "show an experimental document chat sidebar and imply watch mode")
-	cmd.Flags().StringVar(&chatAgent, "chat-agent", "", "chat backend to use with --chat: pi (default), claude, or watchtower (experimental)")
-	cmd.Flags().StringVar(&chatSession, "chat-session", "", "existing session id to resume; for --chat-agent claude it maps to claude --resume, for watchtower to --session (experimental)")
-	cmd.Flags().DurationVar(&idle, "idle", 30*time.Minute,
+	cmd.Flags().BoolVarP(&flags.watch, "watch", "w", false, "watch the file and reload the browser on changes")
+	cmd.Flags().BoolVarP(&flags.light, "light", "l", false, "render in light mode (default is dark)")
+	cmd.Flags().BoolVar(&flags.unsafe, "unsafe", false, "allow raw HTML in markdown and relaxed mermaid security (only use on trusted files)")
+	cmd.Flags().BoolVar(&flags.pdf, "pdf", false, "render to PDF (requires Chrome/Chromium/Edge/Brave) and open it")
+	cmd.Flags().BoolVar(&flags.html, "html", false, "render to HTML next to the input file and open it")
+	cmd.Flags().BoolVar(&flags.force, "force", false, "overwrite an existing output file when using --pdf or --html")
+	cmd.Flags().BoolVarP(&flags.contents, "contents", "c", false, "show a table-of-contents sidebar with header links")
+	cmd.Flags().BoolVar(&flags.chat, "chat", false, "show an experimental document chat sidebar and imply watch mode")
+	cmd.Flags().StringVar(&flags.chatAgent, "chat-agent", "", "chat backend to use with --chat: pi (default), claude, or watchtower (experimental)")
+	cmd.Flags().StringVar(&flags.chatSession, "chat-session", "", "existing session id to resume; for --chat-agent claude it maps to claude --resume, for watchtower to --session (experimental)")
+	cmd.Flags().DurationVar(&flags.idle, "idle", 30*time.Minute,
 		"in watch mode, exit after this long with no browser attached (0 to stay up)")
 	cmd.MarkFlagsMutuallyExclusive("watch", "pdf", "html")
 	cmd.Version = fmt.Sprintf("%s (commit %s, built %s)", version, commit, date)
 	cmd.SilenceUsage = true
 	return cmd
+}
+
+// validate rejects conflicting flags and returns the render options. It turns
+// on watch and contents where the input or another flag implies them.
+func (f *cliFlags) validate(isDir bool) (render.Options, error) {
+	outputMode := f.pdf || f.html
+	if isDir {
+		if outputMode {
+			return render.Options{}, fmt.Errorf("directory input cannot be used with --pdf or --html")
+		}
+		f.watch = true
+		f.contents = true
+	}
+	if f.chat {
+		if outputMode {
+			return render.Options{}, fmt.Errorf("--chat cannot be used with --pdf or --html")
+		}
+		f.watch = true
+		switch f.chatAgent {
+		case "":
+			f.chatAgent = server.AgentPi
+		case server.AgentPi, server.AgentClaude, server.AgentWatchtower:
+		default:
+			return render.Options{}, fmt.Errorf("unknown --chat-agent %q: use pi, claude or watchtower", f.chatAgent)
+		}
+	} else if f.chatAgent != "" || f.chatSession != "" {
+		return render.Options{}, fmt.Errorf("--chat-agent and --chat-session require --chat")
+	}
+	theme := render.ThemeDark
+	if f.light || f.pdf {
+		theme = render.ThemeLight
+	}
+	return render.Options{
+		Theme: theme, Unsafe: f.unsafe, Contents: f.contents,
+		Chat: f.chat, ChatAgent: f.chatAgent, ChatSession: f.chatSession,
+		Idle: f.idle,
+	}, nil
 }
 
 func ensureInputPath(cmd *cobra.Command, path string) (os.FileInfo, error) {
@@ -177,15 +189,8 @@ func createInputFile(path string) error {
 }
 
 func runOnce(path string, opts render.Options) error {
-	html, err := render.File(path, opts)
+	out, err := renderToTemp(path, opts)
 	if err != nil {
-		return err
-	}
-	out, err := render.TempFilePath(path)
-	if err != nil {
-		return err
-	}
-	if err := writeOutputFile(out, html, true); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "rendered %s\n", out)
@@ -197,15 +202,8 @@ func runPDF(ctx context.Context, path string, opts render.Options, force bool) e
 	if err := checkOutputPath(pdfPath, force); err != nil {
 		return err
 	}
-	html, err := render.File(path, opts)
+	htmlPath, err := renderToTemp(path, opts)
 	if err != nil {
-		return err
-	}
-	htmlPath, err := render.TempFilePath(path)
-	if err != nil {
-		return err
-	}
-	if err := writeOutputFile(htmlPath, html, true); err != nil {
 		return err
 	}
 	tmpPDFPath, cleanup, err := tempOutputPath("out.pdf")
@@ -232,11 +230,27 @@ func runHTML(path string, opts render.Options, force bool) error {
 	if err != nil {
 		return err
 	}
-	if err := writeOutputFile(htmlPath, html, force); err != nil {
+	if err := writeOutputFile(htmlPath, bytes.NewReader(html), force); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "wrote %s\n", htmlPath)
 	return openFile(htmlPath)
+}
+
+// renderToTemp renders path to its temp HTML file and returns where that is.
+func renderToTemp(path string, opts render.Options) (string, error) {
+	html, err := render.File(path, opts)
+	if err != nil {
+		return "", err
+	}
+	out, err := render.TempFilePath(path)
+	if err != nil {
+		return "", err
+	}
+	if err := writeOutputFile(out, bytes.NewReader(html), true); err != nil {
+		return "", err
+	}
+	return out, nil
 }
 
 func pdfOutputPath(source string) string {
@@ -274,7 +288,7 @@ func tempOutputPath(name string) (string, func(), error) {
 	return filepath.Join(dir, name), cleanup, nil
 }
 
-func writeOutputFile(path string, data []byte, force bool) error {
+func writeOutputFile(path string, src io.Reader, force bool) error {
 	out, err := createOutputFile(path, force)
 	if err != nil {
 		return err
@@ -285,7 +299,7 @@ func writeOutputFile(path string, data []byte, force bool) error {
 			_ = os.Remove(path)
 		}
 	}()
-	if _, err := out.Write(data); err != nil {
+	if _, err := io.Copy(out, src); err != nil {
 		_ = out.Close()
 		return fmt.Errorf("write %s: %w", path, err)
 	}
@@ -304,25 +318,7 @@ func copyOutputFile(source, dest string, force bool) error {
 	defer func() {
 		_ = in.Close()
 	}()
-	out, err := createOutputFile(dest, force)
-	if err != nil {
-		return err
-	}
-	success := false
-	defer func() {
-		if !success {
-			_ = os.Remove(dest)
-		}
-	}()
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return fmt.Errorf("write %s: %w", dest, err)
-	}
-	if err := out.Close(); err != nil {
-		return fmt.Errorf("close %s: %w", dest, err)
-	}
-	success = true
-	return nil
+	return writeOutputFile(dest, in, force)
 }
 
 func createOutputFile(path string, force bool) (*os.File, error) {
@@ -364,17 +360,10 @@ func checkOutputPath(path string, force bool) error {
 }
 
 func removeExistingOutput(path string) error {
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	if err := checkOutputPath(path, true); err != nil {
+		return err
 	}
-	if err != nil {
-		return fmt.Errorf("check output %s: %w", path, err)
-	}
-	if info.IsDir() {
-		return fmt.Errorf("output %s is a directory", path)
-	}
-	if err := os.Remove(path); err != nil {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove existing output %s: %w", path, err)
 	}
 	return nil

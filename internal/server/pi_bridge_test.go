@@ -12,34 +12,48 @@ type bufferWriteCloser struct {
 
 func (b *bufferWriteCloser) Close() error { return nil }
 
-func TestAssistantTextFromPiJSONUsesStreamingDeltas(t *testing.T) {
-	data := []byte(strings.Join([]string{
+func piReplyText(t *testing.T, lines string) string {
+	t.Helper()
+	var reply piReply
+	var got string
+	err := scanJSONLines(strings.NewReader(lines), func(event piJSONEvent) {
+		text, done, err := reply.handle(event)
+		if err != nil {
+			t.Fatalf("handle event: %v", err)
+		}
+		if done {
+			got = text
+		}
+	})
+	if err != nil {
+		t.Fatalf("scan events: %v", err)
+	}
+	return got
+}
+
+func TestPiReplyUsesStreamingDeltas(t *testing.T) {
+	got := piReplyText(t, strings.Join([]string{
 		`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hello"}}`,
 		`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":" world"}}`,
 		`{"type":"agent_end","messages":[]}`,
 	}, "\n"))
-
-	got := assistantTextFromPiJSON(data)
 	if got != "Hello world" {
-		t.Fatalf("assistantTextFromPiJSON() = %q, want %q", got, "Hello world")
+		t.Fatalf("reply = %q, want %q", got, "Hello world")
 	}
 }
 
-func TestAssistantTextFromPiJSONFallsBackToAgentEndMessage(t *testing.T) {
-	data := []byte(`{"type":"agent_end","messages":[{"role":"user","content":"question"},{"role":"assistant","content":[{"type":"text","text":"answer"}]}]}`)
-
-	got := assistantTextFromPiJSON(data)
+func TestPiReplyFallsBackToAgentEndMessage(t *testing.T) {
+	got := piReplyText(t, `{"type":"agent_end","messages":[{"role":"user","content":"question"},{"role":"assistant","content":[{"type":"text","text":"answer"}]}]}`)
 	if got != "answer" {
-		t.Fatalf("assistantTextFromPiJSON() = %q, want %q", got, "answer")
+		t.Fatalf("reply = %q, want %q", got, "answer")
 	}
 }
 
 func TestPiRPCBackendAbortAndDrain(t *testing.T) {
 	stdin := &bufferWriteCloser{}
 	backend := &piRPCBackend{
-		stdin:  stdin,
-		events: make(chan piJSONEvent, 1),
-		done:   make(chan error, 1),
+		agentProcess: &agentProcess{stdin: stdin},
+		events:       make(chan piJSONEvent, 1),
 	}
 	backend.events <- piJSONEvent{Type: "agent_end"}
 

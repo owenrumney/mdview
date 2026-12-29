@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/owenrumney/mdview/render"
 )
 
@@ -91,30 +93,19 @@ func TestWriteOutputFileForceBehavior(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out.html")
 			if tt.existing {
-				if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
-					t.Fatalf("write existing output: %v", err)
-				}
+				require.NoError(t, os.WriteFile(path, []byte("old"), 0o600))
 			}
 
-			err := writeOutputFile(path, []byte("new"), tt.force)
+			err := writeOutputFile(path, strings.NewReader("new"), tt.force)
 			if tt.wantErr != "" {
-				if err == nil {
-					t.Fatalf("writeOutputFile() error = nil, want %q", tt.wantErr)
-				}
-				if !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("writeOutputFile() error = %q, want to contain %q", err, tt.wantErr)
-				}
-			} else if err != nil {
-				t.Fatalf("writeOutputFile() unexpected error: %v", err)
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
 			}
 
 			got, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatalf("read output: %v", err)
-			}
-			if string(got) != tt.wantData {
-				t.Fatalf("output data = %q, want %q", got, tt.wantData)
-			}
+			require.NoError(t, err)
+			require.Equal(t, tt.wantData, string(got))
 		})
 	}
 }
@@ -131,25 +122,14 @@ func TestWriteOutputFileDoesNotReplaceDirectory(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out.html")
-			if err := os.Mkdir(path, 0o700); err != nil {
-				t.Fatalf("create output directory: %v", err)
-			}
+			require.NoError(t, os.Mkdir(path, 0o700))
 
-			err := writeOutputFile(path, []byte("new"), tt.force)
-			if err == nil {
-				t.Fatal("writeOutputFile() error = nil, want directory error")
-			}
-			if !strings.Contains(err.Error(), "is a directory") {
-				t.Fatalf("writeOutputFile() error = %q, want directory error", err)
-			}
+			err := writeOutputFile(path, strings.NewReader("new"), tt.force)
+			require.ErrorContains(t, err, "is a directory")
 
 			info, err := os.Stat(path)
-			if err != nil {
-				t.Fatalf("stat output directory: %v", err)
-			}
-			if !info.IsDir() {
-				t.Fatal("output directory was replaced")
-			}
+			require.NoError(t, err)
+			require.True(t, info.IsDir(), "output directory was replaced")
 		})
 	}
 }
@@ -180,49 +160,30 @@ func TestWriteOutputFileSymlink(t *testing.T) {
 			dir := t.TempDir()
 			target := filepath.Join(dir, "target.txt")
 			path := filepath.Join(dir, "out.html")
-			if err := os.WriteFile(target, []byte("target"), 0o600); err != nil {
-				t.Fatalf("write symlink target: %v", err)
-			}
+			require.NoError(t, os.WriteFile(target, []byte("target"), 0o600))
 			if err := os.Symlink(target, path); err != nil {
 				t.Skipf("symlinks unavailable: %v", err)
 			}
 
-			err := writeOutputFile(path, []byte("new"), tt.force)
+			err := writeOutputFile(path, strings.NewReader("new"), tt.force)
 			if tt.wantErr != "" {
-				if err == nil {
-					t.Fatalf("writeOutputFile() error = nil, want %q", tt.wantErr)
-				}
-				if !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("writeOutputFile() error = %q, want to contain %q", err, tt.wantErr)
-				}
-			} else if err != nil {
-				t.Fatalf("writeOutputFile() unexpected error: %v", err)
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
 			}
 
 			targetData, err := os.ReadFile(target)
-			if err != nil {
-				t.Fatalf("read symlink target: %v", err)
-			}
-			if string(targetData) != "target" {
-				t.Fatalf("symlink target data = %q, want %q", targetData, "target")
-			}
+			require.NoError(t, err)
+			require.Equal(t, "target", string(targetData))
 
 			info, err := os.Lstat(path)
-			if err != nil {
-				t.Fatalf("lstat output: %v", err)
-			}
+			require.NoError(t, err)
 			gotSymlink := info.Mode()&os.ModeSymlink != 0
-			if gotSymlink != tt.wantSymlink {
-				t.Fatalf("output symlink = %v, want %v", gotSymlink, tt.wantSymlink)
-			}
+			require.Equal(t, tt.wantSymlink, gotSymlink)
 			if tt.wantOutputData != "" {
 				got, err := os.ReadFile(path)
-				if err != nil {
-					t.Fatalf("read output: %v", err)
-				}
-				if string(got) != tt.wantOutputData {
-					t.Fatalf("output data = %q, want %q", got, tt.wantOutputData)
-				}
+				require.NoError(t, err)
+				require.Equal(t, tt.wantOutputData, string(got))
 			}
 		})
 	}
@@ -295,75 +256,36 @@ func TestRootCmdDoesNotCreateMissingFileWhenDeclined(t *testing.T) {
 	}
 }
 
-func TestRootCmdChatRejectsOutputModes(t *testing.T) {
-	mdPath := filepath.Join(t.TempDir(), "notes.md")
-	if err := os.WriteFile(mdPath, []byte("# Notes\n"), 0o600); err != nil {
-		t.Fatalf("write markdown: %v", err)
-	}
-
-	cmd := newRootCmd()
-	cmd.SetArgs([]string{"--chat", "--pdf", mdPath})
-	cmd.SetOut(io.Discard)
-	cmd.SetErr(io.Discard)
-
-	err := cmd.Execute()
-	if err == nil {
-		t.Fatal("Execute() error = nil, want --chat output mode error")
-	}
-	if !strings.Contains(err.Error(), "--chat cannot be used with --pdf or --html") {
-		t.Fatalf("Execute() error = %q, want --chat output mode error", err)
-	}
-}
-
-func TestRootCmdChatBackendFlagsRequireChat(t *testing.T) {
-	mdPath := filepath.Join(t.TempDir(), "notes.md")
-	if err := os.WriteFile(mdPath, []byte("# Notes\n"), 0o600); err != nil {
-		t.Fatalf("write markdown: %v", err)
-	}
-
-	cmd := newRootCmd()
-	cmd.SetArgs([]string{"--watch", "--chat-agent", "watchtower", "--chat-session", "wt-test", mdPath})
-	cmd.SetOut(io.Discard)
-	cmd.SetErr(io.Discard)
-
-	err := cmd.Execute()
-	if err == nil {
-		t.Fatal("Execute() error = nil, want chat backend flags require --chat error")
-	}
-	if !strings.Contains(err.Error(), "require --chat") {
-		t.Fatalf("Execute() error = %q, want require --chat error", err)
-	}
-}
-
-func TestRootCmdMutuallyExclusiveFlags(t *testing.T) {
-	mdPath := filepath.Join(t.TempDir(), "notes.md")
-	if err := os.WriteFile(mdPath, []byte("# Notes\n"), 0o600); err != nil {
-		t.Fatalf("write markdown: %v", err)
-	}
+func TestRootCmdRejectsFlagCombinations(t *testing.T) {
+	const (
+		exclusive  = "none of the others"
+		chatOutput = "--chat cannot be used with --pdf or --html"
+	)
 	tests := []struct {
-		name string
-		args []string
+		name    string
+		args    []string
+		wantErr string
 	}{
-		{name: "watch and pdf", args: []string{"--watch", "--pdf", mdPath}},
-		{name: "watch and html", args: []string{"--watch", "--html", mdPath}},
-		{name: "pdf and html", args: []string{"--pdf", "--html", mdPath}},
-		{name: "all output modes", args: []string{"--watch", "--pdf", "--html", mdPath}},
+		{name: "chat and pdf", args: []string{"--chat", "--pdf"}, wantErr: chatOutput},
+		{name: "chat backend flags without chat", args: []string{"--watch", "--chat-agent", "watchtower", "--chat-session", "wt-test"}, wantErr: "require --chat"},
+		{name: "unknown chat agent", args: []string{"--chat", "--chat-agent", "nope"}, wantErr: `unknown --chat-agent "nope"`},
+		{name: "watch and pdf", args: []string{"--watch", "--pdf"}, wantErr: exclusive},
+		{name: "watch and html", args: []string{"--watch", "--html"}, wantErr: exclusive},
+		{name: "pdf and html", args: []string{"--pdf", "--html"}, wantErr: exclusive},
+		{name: "all output modes", args: []string{"--watch", "--pdf", "--html"}, wantErr: exclusive},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			mdPath := filepath.Join(t.TempDir(), "notes.md")
+			require.NoError(t, os.WriteFile(mdPath, []byte("# Notes\n"), 0o600))
+
 			cmd := newRootCmd()
-			cmd.SetArgs(tt.args)
+			cmd.SetArgs(append(tt.args, mdPath))
 			cmd.SetOut(io.Discard)
 			cmd.SetErr(io.Discard)
 
-			err := cmd.Execute()
-			if err == nil {
-				t.Fatal("Execute() error = nil, want mutual exclusion error")
-			}
-			if !strings.Contains(err.Error(), "none of the others") {
-				t.Fatalf("Execute() error = %q, want mutual exclusion error", err)
-			}
+			require.ErrorContains(t, cmd.Execute(), tt.wantErr)
 		})
 	}
 }
@@ -400,13 +322,9 @@ func TestRunHTML(t *testing.T) {
 			dir := t.TempDir()
 			mdPath := filepath.Join(dir, "notes.md")
 			htmlPath := filepath.Join(dir, "notes.html")
-			if err := os.WriteFile(mdPath, []byte("# Hello\n"), 0o600); err != nil {
-				t.Fatalf("write markdown: %v", err)
-			}
+			require.NoError(t, os.WriteFile(mdPath, []byte("# Hello\n"), 0o600))
 			if tt.existingHTML {
-				if err := os.WriteFile(htmlPath, []byte("old"), 0o600); err != nil {
-					t.Fatalf("write existing html: %v", err)
-				}
+				require.NoError(t, os.WriteFile(htmlPath, []byte("old"), 0o600))
 			}
 
 			opened := ""
@@ -417,42 +335,25 @@ func TestRunHTML(t *testing.T) {
 
 			err := runHTML(mdPath, render.Options{Theme: render.ThemeDark}, tt.force)
 			if tt.wantErr != "" {
-				if err == nil {
-					t.Fatalf("runHTML() error = nil, want %q", tt.wantErr)
-				}
-				if !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("runHTML() error = %q, want to contain %q", err, tt.wantErr)
-				}
-			} else if err != nil {
-				t.Fatalf("runHTML() unexpected error: %v", err)
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
 			}
 
-			if (opened != "") != tt.wantOpened {
-				t.Fatalf("opened = %q, want opened %v", opened, tt.wantOpened)
-			}
+			require.Equal(t, tt.wantOpened, opened != "")
 			if tt.wantOpened {
 				wantOpened, err := filepath.Abs(htmlPath)
-				if err != nil {
-					t.Fatalf("resolve html path: %v", err)
-				}
-				if opened != wantOpened {
-					t.Fatalf("opened = %q, want %q", opened, wantOpened)
-				}
+				require.NoError(t, err)
+				require.Equal(t, wantOpened, opened)
 			}
 
 			got, err := os.ReadFile(htmlPath)
-			if err != nil {
-				t.Fatalf("read html output: %v", err)
-			}
+			require.NoError(t, err)
 			if tt.wantOldHTML {
-				if string(got) != "old" {
-					t.Fatalf("html output = %q, want old content", got)
-				}
+				require.Equal(t, "old", string(got))
 				return
 			}
-			if !bytes.Contains(got, []byte("Hello")) {
-				t.Fatalf("html output does not contain rendered markdown heading: %q", got)
-			}
+			require.Contains(t, string(got), "Hello")
 		})
 	}
 }

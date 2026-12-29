@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,16 +14,31 @@ import (
 	"github.com/owenrumney/mdview/render"
 )
 
-func TestHandleChatRequiresToken(t *testing.T) {
+// echoBackend replies with the message it was sent.
+type echoBackend struct{}
+
+func (echoBackend) Reply(_ context.Context, _, message string, _ *chatSelection) (string, error) {
+	return message, nil
+}
+
+func (echoBackend) Close() error { return nil }
+
+// postChat sends body to a chat handler whose token is "secret".
+func postChat(t *testing.T, opts render.Options, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "notes.md")
 	if err := os.WriteFile(path, []byte("# Notes\n"), 0o600); err != nil {
 		t.Fatalf("write markdown: %v", err)
 	}
-
-	req := httptest.NewRequest(http.MethodPost, "/chat", bytes.NewBufferString(`{"message":"hello"}`))
+	req := httptest.NewRequest(http.MethodPost, "/chat", bytes.NewBufferString(body))
+	req.Header.Set("X-Mdview-Token", token)
 	rec := httptest.NewRecorder()
+	handleChat(servedDocument{root: path}, "secret", opts, echoBackend{}).ServeHTTP(rec, req)
+	return rec
+}
 
-	handleChat(servedDocument{root: path}, "secret", render.Options{}, nil).ServeHTTP(rec, req)
+func TestHandleChatRequiresToken(t *testing.T) {
+	rec := postChat(t, render.Options{}, "", `{"message":"hello"}`)
 
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
@@ -30,16 +46,7 @@ func TestHandleChatRequiresToken(t *testing.T) {
 }
 
 func TestHandleChatRendersReplySafelyWhenDocumentAllowsUnsafeHTML(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "notes.md")
-	if err := os.WriteFile(path, []byte("# Notes\n"), 0o600); err != nil {
-		t.Fatalf("write markdown: %v", err)
-	}
-
-	req := httptest.NewRequest(http.MethodPost, "/chat", bytes.NewBufferString(`{"message":"<script>alert(1)</script>"}`))
-	req.Header.Set("X-Mdview-Token", "secret")
-	rec := httptest.NewRecorder()
-
-	handleChat(servedDocument{root: path}, "secret", render.Options{Unsafe: true}, nil).ServeHTTP(rec, req)
+	rec := postChat(t, render.Options{Unsafe: true}, "secret", `{"message":"<script>alert(1)</script>"}`)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
@@ -53,17 +60,8 @@ func TestHandleChatRendersReplySafelyWhenDocumentAllowsUnsafeHTML(t *testing.T) 
 	}
 }
 
-func TestHandleChatMockResponse(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "notes.md")
-	if err := os.WriteFile(path, []byte("# Notes\n"), 0o600); err != nil {
-		t.Fatalf("write markdown: %v", err)
-	}
-
-	req := httptest.NewRequest(http.MethodPost, "/chat", bytes.NewBufferString(`{"message":"summarise this"}`))
-	req.Header.Set("X-Mdview-Token", "secret")
-	rec := httptest.NewRecorder()
-
-	handleChat(servedDocument{root: path}, "secret", render.Options{}, nil).ServeHTTP(rec, req)
+func TestHandleChatReturnsBackendReply(t *testing.T) {
+	rec := postChat(t, render.Options{}, "secret", `{"message":"summarise this"}`)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
@@ -71,9 +69,6 @@ func TestHandleChatMockResponse(t *testing.T) {
 	var res chatResponse
 	if err := json.NewDecoder(rec.Body).Decode(&res); err != nil {
 		t.Fatalf("decode response: %v", err)
-	}
-	if !strings.Contains(res.Reply, "Chat UI is wired up") {
-		t.Fatalf("reply = %q, want mock backend message", res.Reply)
 	}
 	if !strings.Contains(res.Reply, "summarise this") {
 		t.Fatalf("reply = %q, want echoed message", res.Reply)

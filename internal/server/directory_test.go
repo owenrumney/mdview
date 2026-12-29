@@ -1,7 +1,6 @@
 package server
 
 import (
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -61,23 +60,21 @@ func TestServedDocumentWithFreshFilesPicksUpNewMarkdown(t *testing.T) {
 
 func TestServedDocumentSelectedAllowsNestedMarkdown(t *testing.T) {
 	doc := servedDocument{root: t.TempDir(), dir: true, files: []string{"nested/a.md"}}
-	req := httptest.NewRequest("GET", "/?file=nested/a.md", nil)
 
-	path, current, err := doc.selected(req)
+	path, current, err := doc.selectedFile("nested/a.md")
 	if err != nil {
-		t.Fatalf("selected() error = %v", err)
+		t.Fatalf("selectedFile() error = %v", err)
 	}
 	if current != "nested/a.md" || path != filepath.Join(doc.root, "nested", "a.md") {
-		t.Fatalf("selected() = %q, %q; want nested/a.md", path, current)
+		t.Fatalf("selectedFile() = %q, %q; want nested/a.md", path, current)
 	}
 }
 
 func TestServedDocumentSelectedRejectsTraversal(t *testing.T) {
 	doc := servedDocument{root: t.TempDir(), dir: true, files: []string{"a.md"}}
-	req := httptest.NewRequest("GET", "/?file=../secret.md", nil)
 
-	_, _, err := doc.selected(req)
+	_, _, err := doc.selectedFile("../secret.md")
 	if err == nil {
-		t.Fatal("selected() error = nil, want unknown file error")
+		t.Fatal("selectedFile() error = nil, want unknown file error")
 	}
 }
